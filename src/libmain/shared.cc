@@ -245,7 +245,7 @@ LegacyArgs::LegacyArgs(
         .longName = "no-build-output",
         .shortName = 'Q',
         .description = "Do not show build output.",
-        .handler = {[&]() { setLogFormat(LogFormat::raw); }},
+        .handler = {[]() { logFormatSettings.logFormat.override("raw"); }},
     });
 
     addFlag({
@@ -326,6 +326,14 @@ bool LegacyArgs::processArgs(const Strings & args, bool finish)
     if (!parseArg(pos, ss.end()))
         throw UsageError("unexpected argument '%1%'", args.front());
     return true;
+}
+
+void LegacyArgs::initialFlagsProcessed()
+{
+    MixCommonArgs::initialFlagsProcessed();
+    if (programName != "nix-daemon")
+        if (auto & fmt = logFormatSettings.logFormat.get())
+            setLogFormat(*fmt);
 }
 
 void parseCmdLine(int argc, char ** argv, fun<bool(Strings::iterator & arg, const Strings::iterator & end)> parseArg)

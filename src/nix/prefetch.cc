@@ -210,7 +210,8 @@ static int main_nix_prefetch_url(int argc, char ** argv)
         if (args.size() > 2)
             throw UsageError("too many arguments");
 
-        setLogFormat("bar");
+        if (!logFormatSettings.logFormat.get())
+            setLogFormat(LogFormat::bar);
 
         auto store = openStore();
         auto state = std::make_shared<EvalState>(myArgs.lookupPath, store, fetchSettings, evalSettings);

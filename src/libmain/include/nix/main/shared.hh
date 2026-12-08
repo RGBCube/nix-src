@@ -63,6 +63,8 @@ struct LegacyArgs : public MixCommonArgs, public RootArgs
     bool processFlag(Strings::iterator & pos, Strings::iterator end) override;
 
     bool processArgs(const Strings & args, bool finish) override;
+
+    void initialFlagsProcessed() override;
 };
 
 /**

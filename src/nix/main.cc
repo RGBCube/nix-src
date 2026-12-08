@@ -128,6 +128,7 @@ struct NixArgs : virtual MultiCommand, virtual MixCommonArgs, virtual RootArgs
     bool refresh = false;
     bool helpRequested = false;
     bool showVersion = false;
+    bool printBuildLogs = false;
 
     NixArgs()
         : MultiCommand("", RegisterCommand::getCommandsFor({}))
@@ -153,7 +154,7 @@ struct NixArgs : virtual MultiCommand, virtual MixCommonArgs, virtual RootArgs
             .shortName = 'L',
             .description = "Print full build logs on standard error.",
             .category = loggingCategory,
-            .handler = {[&]() { logger->setPrintBuildLogs(true); }},
+            .handler = {&printBuildLogs, true},
         });
 
         addFlag({
@@ -646,9 +647,6 @@ void mainWrapped(int argc, char ** argv)
 
     evalSettings.pureEval = true;
 
-#ifndef _WIN32
-    setLogFormat("bar");
-#endif
     settings.verboseBuild = false;
 
     // If on a terminal, progress will be displayed via progress bars etc. (thus verbosity=notice)
@@ -754,6 +752,16 @@ void mainWrapped(int argc, char ** argv)
     } catch (UsageError &) {
         if (!args.helpRequested && !args.completions)
             throw;
+    }
+
+    if (!args.helpRequested && !args.completions && !args.showVersion) {
+        if (auto & fmt = logFormatSettings.logFormat.get())
+            setLogFormat(*fmt);
+        else
+            setLogFormat(LogFormat::bar);
+
+        if (args.printBuildLogs)
+            logger->setPrintBuildLogs(true);
     }
 
     applyJSONLogger();

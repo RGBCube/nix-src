@@ -5,7 +5,6 @@
 #include "nix/util/config-global.hh"
 #include "nix/store/globals.hh"
 #include "nix/util/logging.hh"
-#include "nix/main/loggers.hh"
 #include "nix/util/util.hh"
 #include "nix/main/plugin.hh"
 
@@ -61,14 +60,6 @@ MixCommonArgs::MixCommonArgs(const std::string & programName)
                             completions.add(s.first, fmt("Set the `%s` setting.", s.first));
                 }
             },
-    });
-
-    addFlag({
-        .longName = "log-format",
-        .description = "Set the format of log output; one of `raw`, `internal-json`, `bar`, `bar-with-logs` or `tui`.",
-        .category = loggingCategory,
-        .labels = {"format"},
-        .handler = {[](std::string format) { setLogFormat(format); }},
     });
 
     addFlag({

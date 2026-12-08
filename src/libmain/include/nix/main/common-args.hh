@@ -12,11 +12,11 @@ static constexpr auto miscCategory = "Miscellaneous global options";
 
 class MixCommonArgs : public virtual Args
 {
-    void initialFlagsProcessed() override;
 public:
     std::string programName;
     MixCommonArgs(const std::string & programName);
 protected:
+    void initialFlagsProcessed() override;
     virtual void pluginsInited() {}
 };
 

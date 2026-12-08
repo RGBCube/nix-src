@@ -1,14 +1,14 @@
 #include "nix/main/loggers.hh"
+#include "nix/main/common-args.hh"
 #include "nix/util/environment-variables.hh"
 #include "nix/main/progress-bar.hh"
+#include "nix/util/config-global.hh"
 
 namespace nix {
 
-LogFormat defaultLogFormat = LogFormat::raw;
-
-LogFormat parseLogFormat(const std::string & logFormatStr)
+static LogFormat parseLogFormat(const std::string & logFormatStr)
 {
-    if (logFormatStr == "raw" || getEnv("NIX_GET_COMPLETIONS"))
+    if (logFormatStr == "raw")
         return LogFormat::raw;
     else if (logFormatStr == "raw-with-logs")
         return LogFormat::rawWithLogs;
@@ -20,12 +20,39 @@ LogFormat parseLogFormat(const std::string & logFormatStr)
         return LogFormat::barWithLogs;
     else if (logFormatStr == "tui")
         return LogFormat::tui;
-    throw Error("option 'log-format' has an invalid value '%s'", logFormatStr);
+    throw UsageError("option 'log-format' has an invalid value '%s'", logFormatStr);
 }
 
-std::unique_ptr<Logger> makeDefaultLogger()
+std::optional<std::string> LogFormatSetting::parse(const std::string & str) const
 {
-    switch (defaultLogFormat) {
+    if (str.empty())
+        return std::nullopt;
+    parseLogFormat(str);
+    return str;
+}
+
+void LogFormatSetting::convertToArg(Args & args, const std::string & category)
+{
+    args.addFlag({
+        .longName = name,
+        .description =
+            "Set the format of log output; one of `raw`, `raw-with-logs`, `internal-json`, `bar`, `bar-with-logs` or `tui`.",
+        .category = loggingCategory,
+        .labels = {"format"},
+        .handler = {[this](std::string s) {
+            parseLogFormat(s);
+            override(s);
+        }},
+    });
+}
+
+LogFormatSettings logFormatSettings;
+
+static GlobalConfig::Register rLogFormatSettings(&logFormatSettings);
+
+static std::unique_ptr<Logger> makeLogger(LogFormat format)
+{
+    switch (format) {
     case LogFormat::raw:
         return makeSimpleLogger(false);
     case LogFormat::rawWithLogs:
@@ -53,9 +80,9 @@ void setLogFormat(const std::string & logFormatStr)
 
 void setLogFormat(const LogFormat & logFormat)
 {
-    defaultLogFormat = logFormat;
+    auto format = getEnv("NIX_GET_COMPLETIONS") ? LogFormat::raw : logFormat;
     logger->stop();
-    logger = makeDefaultLogger().release();
+    logger = makeLogger(format).release();
 }
 
 } // namespace nix
