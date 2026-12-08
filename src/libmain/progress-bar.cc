@@ -6,15 +6,22 @@
 #include "nix/util/file-system.hh"
 #include "nix/store/names.hh"
 #include "nix/store/store-api.hh"
+#include "nix/store/derivations.hh"
 #include "nix/store/active-builds.hh"
 #include "nix/util/util.hh"
 
+#include <nlohmann/json.hpp>
+
 #include <deque>
+#include <functional>
 #include <map>
+#include <span>
 #include <thread>
 #include <sstream>
 #include <iostream>
 #include <chrono>
+#include <unordered_map>
+#include <unordered_set>
 
 #ifndef _WIN32
 #  include <poll.h>
@@ -78,6 +85,22 @@ struct GCStatus
 static auto * const progressBarStore = new Sync<std::weak_ptr<Store>>();
 
 /**
+ * Pending `queryMissing()` results reported before a build begins,
+ * consumed by tree-based progress indicators to populate the queued
+ * dependency graph upfront. Intentionally leaked like `progressBarStore`.
+ */
+struct PendingMissing
+{
+    std::weak_ptr<Store> store;
+    std::vector<std::string> willBuild;
+    std::vector<std::string> willSubstitute;
+    uint64_t expectedSubstitutes = 0;
+    std::function<void()> onNotify;
+};
+
+static auto * const progressBarMissing = new Sync<PendingMissing>();
+
+/**
  * Base class for loggers that keep track of the running activities
  * and display their progress in a "frame" of one or more lines at the
  * bottom of the terminal. Log messages are printed above the frame.
@@ -104,17 +127,33 @@ protected:
         std::chrono::time_point<std::chrono::steady_clock> startTime;
         bool logged = false;
         /**
+         * For `actStringly` activities, the structured activity name
+         * (e.g. `"LockFlake"`, `"EvaluateFlakeDerivationOutput"`, `"CollectGarbage"`).
+         */
+        std::string activityName;
+
+        /**
          * Set for `CollectGarbage` activities.
          */
         std::optional<GCStatus> gc;
 
         /**
-         * For `actBuild` activities, the derivation being built, and
-         * the remote machine it's being built on (empty for local
-         * builds).
+         * For `actBuild`, `actPostBuildHook`, and `actBuildWaiting`
+         * activities, the derivation path (and remote machine for builds).
          */
         std::optional<std::string> drvPath;
         std::string machineName;
+
+        /**
+         * For `actSubstitute`, `actQueryPathInfo`, and `actCopyPath`
+         * activities, the store path and source/destination store URIs.
+         */
+        std::optional<std::string> storePath;
+        std::string substituter;
+        std::string srcStore;
+        std::string dstStore;
+        bool actFailed = false;
+        bool hasGraph = false;
     };
 
     struct ActivitiesByType
@@ -215,7 +254,7 @@ protected:
     void unhideCursorIfNeeded() const
     {
         if (isTTY)
-            writeToStderr("\e[?25h");
+            writeToStderr("\e[?7h\e[?25h");
     }
 
     ProgressBarBase(bool isTTY)
@@ -246,6 +285,17 @@ protected:
      * progress bar is active and not paused.
      */
     virtual void resumeInput(State & state) {}
+
+    /**
+     * Hooks for subclasses that track the build/substitution dependency graph.
+     * Called with the state lock held.
+     */
+    virtual void onActivityStarted(State & state, const ActInfo & act) {}
+    virtual void onActivityStopped(State & state, ActivityId id, const ActInfo & act) {}
+    virtual void onCopyPathsGraph(
+        ActivityId actId, const std::string & srcStore, const std::string & dstStore, const nlohmann::json & refs)
+    {
+    }
 
 public:
 
@@ -413,7 +463,7 @@ public:
         }
     }
 
-    void logActivity(State & state, Verbosity lvl, ActInfo & act) noexcept
+    virtual void logActivity(State & state, Verbosity lvl, ActInfo & act) noexcept
     {
         if (!act.logged && lvl <= verbosity && !act.s.empty() && act.type != actBuildWaiting) {
             log(state, lvl, act.s + "...");
@@ -459,24 +509,50 @@ public:
         }
 
         if (type == actSubstitute) {
-            auto name = storePathToName(getS(fields, 0));
-            auto sub = getS(fields, 1);
+            auto path = std::string(getS(fields, 0));
+            auto name = storePathToName(path);
+            auto sub = std::string(getS(fields, 1));
             i->s =
                 fmt(hasPrefix(sub, "local") ? "copying " ANSI_BOLD "%s" ANSI_NORMAL " from %s"
                                             : "fetching " ANSI_BOLD "%s" ANSI_NORMAL " from %s",
                     name,
                     sub);
+            i->storePath = std::move(path);
+            i->substituter = std::move(sub);
         }
 
         if (type == actPostBuildHook) {
-            auto name = storePathToNameWithoutDrvSuffix(getS(fields, 0));
+            auto path = std::string(getS(fields, 0));
+            auto name = storePathToNameWithoutDrvSuffix(path);
             i->s = fmt("post-build " ANSI_BOLD "%s" ANSI_NORMAL, name);
             i->name = DrvName(name).name;
+            i->drvPath = std::move(path);
+        }
+
+        if (type == actBuildWaiting && !fields.empty()) {
+            if (auto p = std::get_if<std::string>(&fields[0].raw))
+                i->drvPath = *p;
         }
 
         if (type == actQueryPathInfo) {
-            auto name = storePathToName(getS(fields, 0));
-            i->s = fmt("querying " ANSI_BOLD "%s" ANSI_NORMAL " on %s", name, getS(fields, 1));
+            auto path = std::string(getS(fields, 0));
+            auto name = storePathToName(path);
+            auto sub = std::string(getS(fields, 1));
+            i->s = fmt("querying " ANSI_BOLD "%s" ANSI_NORMAL " on %s", name, sub);
+            i->storePath = std::move(path);
+            i->substituter = std::move(sub);
+        }
+
+        if (type == actCopyPath) {
+            if (fields.size() >= 1)
+                if (auto p = std::get_if<std::string>(&fields[0].raw))
+                    i->storePath = *p;
+            if (fields.size() >= 2)
+                if (auto p = std::get_if<std::string>(&fields[1].raw))
+                    i->srcStore = *p;
+            if (fields.size() >= 3)
+                if (auto p = std::get_if<std::string>(&fields[2].raw))
+                    i->dstStore = *p;
         }
 
         if ((type == actFileTransfer && hasAncestor(*state, actCopyPath, parent))
@@ -484,6 +560,7 @@ public:
             || (type == actCopyPath && hasAncestor(*state, actSubstitute, parent)))
             i->visible = false;
 
+        onActivityStarted(*state, *i);
         update(*state);
     }
 
@@ -498,6 +575,7 @@ public:
         auto state(state_.lock());
 
         auto i = addActivity(*state, act, lvl, actStringly, std::string(s), parent);
+        i->activityName = std::string(name);
 
         if (name == "CollectGarbage") {
             i->gc.emplace();
@@ -510,19 +588,26 @@ public:
         update(*state);
     }
 
-    /* Check whether an activity has an ancestor with the specified
-       type. */
-    bool hasAncestor(State & state, ActivityType type, ActivityId act)
+    /* Return the closest ancestor activity with the specified type, or
+       nullptr if none exists. */
+    static const ActInfo * findAncestor(State & state, ActivityType type, ActivityId act)
     {
         while (act != 0) {
             auto i = state.its.find(act);
             if (i == state.its.end())
                 break;
             if (i->second->type == type)
-                return true;
+                return &*i->second;
             act = i->second->parent;
         }
-        return false;
+        return nullptr;
+    }
+
+    /* Check whether an activity has an ancestor with the specified
+       type. */
+    static bool hasAncestor(State & state, ActivityType type, ActivityId act)
+    {
+        return findAncestor(state, type, act) != nullptr;
     }
 
     void stopActivity(ActivityId act) noexcept override
@@ -538,6 +623,8 @@ public:
 
             for (auto & j : i->second->expectedByType)
                 state->activitiesByType[j.first].expected -= j.second;
+
+            onActivityStopped(*state, act, *i->second);
 
             actByType.its.erase(act);
             state->activities.erase(i->second);
@@ -635,6 +722,42 @@ public:
         if (i == state->its.end())
             return;
 
+        if (i->second->type == actBuild || i->second->type == actSubstitute || i->second->type == actCopyPath) {
+            for (auto & [key, value] : fields) {
+                if (key == "error.type")
+                    i->second->actFailed = true;
+                else if (i->second->type == actBuild && key == "nix.build.result") {
+                    if (auto p = std::get_if<const nlohmann::json *>(&value.raw);
+                        p && *p && (*p)->is_object() && (*p)->contains("success")
+                        && (*p)->at("success").is_boolean() && !(*p)->at("success").get<bool>())
+                        i->second->actFailed = true;
+                }
+            }
+        }
+
+        if (i->second->type == actCopyPaths && !hasAncestor(*state, actBuild, i->second->parent)
+            && !hasAncestor(*state, actSubstitute, i->second->parent)) {
+            std::string srcStore, dstStore;
+            const nlohmann::json * refs = nullptr;
+            for (auto & [key, value] : fields) {
+                if (key == "nix.copy.src") {
+                    if (auto p = std::get_if<std::string>(&value.raw))
+                        srcStore = *p;
+                } else if (key == "nix.copy.dst") {
+                    if (auto p = std::get_if<std::string>(&value.raw))
+                        dstStore = *p;
+                } else if (key == "nix.copy.references") {
+                    if (auto p = std::get_if<const nlohmann::json *>(&value.raw); p && *p && (*p)->is_object())
+                        refs = *p;
+                }
+            }
+            if (refs) {
+                i->second->hasGraph = true;
+                onCopyPathsGraph(act, srcStore, dstStore, *refs);
+                update(*state);
+            }
+        }
+
         if (auto & gc = i->second->gc) {
             for (auto & [key, value] : fields) {
                 auto n = std::get_if<uint64_t>(&value.raw);
@@ -688,7 +811,9 @@ public:
            frame. */
         if (screen->altScreen || lines.size() < screen->linesShown)
             s += "\e[J";
-        writeToStderr(s);
+        /* Disable auto-wrap (DECAWM) while drawing the frame so a line can never
+           wrap onto a second physical row if wcwidth and the terminal disagree. */
+        writeToStderr(isTTY ? ("\e[?7l" + s + "\e[?7h") : s);
 
         screen->lastFrame = std::move(frame);
         screen->linesShown = lines.size();
@@ -836,8 +961,12 @@ public:
         auto width = getWindowWidth();
         if (lines.size() > 1 && width > 1 && width != std::numeric_limits<decltype(width)>::max())
             width--;
-        for (auto & line : lines)
+        for (auto & line : lines) {
+            for (char & c : line)
+                if (c == '\n' || c == '\v' || c == '\f')
+                    c = ' ';
             line = filterANSIEscapes(line, false, width);
+        }
 
         redraw(lines);
 
@@ -1179,8 +1308,9 @@ static std::string repeat(std::string_view s, size_t n)
  * (downloads, substitutions, builds, ...), plus a list of other
  * running activities.
  */
-class ProgressIndicator final : public ProgressBarBase
+class ProgressIndicator : public ProgressBarBase
 {
+protected:
     const std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now();
 
     /**
@@ -1189,6 +1319,16 @@ class ProgressIndicator final : public ProgressBarBase
      */
     static constexpr size_t maxHeightPercent = 30;
     static constexpr size_t minLines = 8;
+
+    virtual size_t getMaxHeightPercent() const
+    {
+        return maxHeightPercent;
+    }
+
+    virtual size_t getMinLines() const
+    {
+        return minLines;
+    }
 
     /**
      * Don't show activities in the list of other activities until
@@ -1463,7 +1603,7 @@ public:
 #endif
     }
 
-private:
+protected:
 
 #ifndef _WIN32
     void suspendInput(State & state) override
@@ -1704,7 +1844,7 @@ private:
         /* In full-screen mode, everything must fit on the screen. */
         if (isOnAltScreen())
             return rows > trailerLines ? rows - trailerLines : 0;
-        auto maxLines = std::max(minLines, rows * maxHeightPercent / 100);
+        auto maxLines = std::max(getMinLines(), rows * getMaxHeightPercent() / 100);
         /* Leave room for the "Type 'h' for help" line. The help text
            is shown in addition to the sections. */
         if (inputEnabled && !helpShown)
@@ -1848,7 +1988,7 @@ private:
      * Render the sections showing the progress of each kind of work,
      * using at most `maxLines` lines (see `layoutSections()`).
      */
-    std::vector<std::string> renderSections(
+    virtual std::vector<std::string> renderSections(
         State & state,
         std::chrono::steady_clock::time_point now,
         std::chrono::milliseconds & nextWakeup,
@@ -2123,6 +2263,1764 @@ private:
     }
 };
 
+/**
+ * nom-inspired ANSI colors and Unicode glyphs for `TreeProgressIndicator`.
+ */
+namespace style {
+
+static constexpr std::string_view yellow = "\e[33m";
+static constexpr std::string_view yellowBold = "\e[33;1m";
+static constexpr std::string_view green = "\e[32m";
+static constexpr std::string_view greenBold = "\e[32;1m";
+static constexpr std::string_view blue = "\e[34m";
+static constexpr std::string_view redBold = "\e[31;1m";
+static constexpr std::string_view magenta = "\e[35m";
+static constexpr std::string_view cyan = "\e[36m";
+static constexpr std::string_view cyanBold = "\e[36;1m";
+
+/* Status and activity icons (named by purpose). */
+static constexpr std::string_view iconRunning = "⏵";
+static constexpr std::string_view iconQueued = "⏸";
+static constexpr std::string_view iconDone = "⏶";
+static constexpr std::string_view iconFailed = "⚠";
+static constexpr std::string_view iconDownload = "↓";
+static constexpr std::string_view iconUpload = "↑";
+static constexpr std::string_view iconCrossStoreTransfer = "⇅";
+static constexpr std::string_view iconLocalTransfer = "⇄";
+static constexpr std::string_view iconTransferFrom = "←";
+static constexpr std::string_view iconTransferTo = "→";
+static constexpr std::string_view iconElapsed = "⏱";
+static constexpr std::string_view iconRef = "↗";
+static constexpr std::string_view iconInRef = "↙";
+static constexpr std::string_view iconSummary = "∑";
+static constexpr std::string_view iconQueryPathInfo = "?";
+static constexpr std::string_view iconVerify = "◉";
+static constexpr std::string_view iconOptimise = "◈";
+static constexpr std::string_view iconQueryMissing = "¿";
+static constexpr std::string_view iconEvaluate = "λ";
+static constexpr std::string_view iconLock = "⚷";
+static constexpr std::string_view iconHash = "#";
+static constexpr std::string_view iconFindGarbage = "◎";
+static constexpr std::string_view iconCollectGarbage = "⊘";
+static constexpr std::string_view iconGenericActivity = "∗";
+
+/* Box-drawing and punctuation characters (one char per const, named by shape). */
+static constexpr std::string_view boxHeavyVertical = "┃";
+static constexpr std::string_view boxHeavyUp = "╹";
+static constexpr std::string_view boxHeavyHorizontal = "━";
+static constexpr std::string_view boxHeavyVerticalRight = "┣";
+static constexpr std::string_view boxHeavyUpRight = "┗";
+static constexpr std::string_view boxLightVertical = "│";
+static constexpr std::string_view middleDot = "·";
+static constexpr std::string_view ellipsis = "…";
+
+static bool isLocalStoreUri(std::string_view uri)
+{
+    if (uri.empty())
+        return false;
+    if (uri == "local" || uri == "daemon")
+        return true;
+    try {
+        auto ref = StoreReference::parse(std::string(uri));
+        return std::visit(
+            overloaded{
+                [](const StoreReference::Local &) { return true; },
+                [](const StoreReference::Daemon &) { return true; },
+                [](const StoreReference::Specified & specified) {
+                    return (specified.scheme == "local" || specified.scheme == "unix") && specified.authority.empty();
+                },
+                [](const StoreReference::Auto &) { return false; },
+            },
+            ref.variant);
+    } catch (...) {
+        return false;
+    }
+}
+
+/**
+ * Pick transfer direction glyph using both source and destination store URIs:
+ *   local -> remote:  ↑ (uploading)
+ *   remote -> local:  ↓ (downloading)
+ *   local -> local:   ⇄ (local-to-local)
+ *   remote -> remote: ⇅ (cross-store)
+ */
+static std::string_view transferArrow(std::string_view source, std::string_view destination)
+{
+    bool sourceIsLocal = isLocalStoreUri(source);
+    bool destinationIsLocal = isLocalStoreUri(destination);
+    if (sourceIsLocal && !destinationIsLocal)
+        return iconUpload;
+    else if (!sourceIsLocal && destinationIsLocal)
+        return iconDownload;
+    else if (sourceIsLocal && destinationIsLocal)
+        return iconLocalTransfer;
+    else if (!sourceIsLocal && !destinationIsLocal)
+        return iconCrossStoreTransfer;
+    else
+        unreachable();
+}
+
+/**
+ * Format a verbatim store/builder URI in magenta.
+ */
+static std::string formatUri(std::string_view uri)
+{
+    return fmt("%s%s" ANSI_NORMAL, magenta, uri);
+}
+
+/**
+ * Format a store transfer pair using verbatim Nix store URIs, pinning a local
+ * store to the left: `local → remote`, `local ← remote`, or `source → destination`.
+ */
+static std::string formatTransfer(std::string_view source, std::string_view destination)
+{
+    if (!isLocalStoreUri(source) && isLocalStoreUri(destination))
+        return fmt("%s %s %s", formatUri(destination), iconTransferFrom, formatUri(source));
+    else
+        return fmt("%s %s %s", formatUri(source), iconTransferTo, formatUri(destination));
+}
+
+/**
+ * Return `(ansiColor, glyph)` for any non-DAG Nix activity using its real
+ * `ActivityType` or `actStringly` structured activity name.
+ */
+static std::pair<std::string_view, std::string_view> activityIcon(ActivityType type, std::string_view name)
+{
+    switch (type) {
+    case actCopyPath:
+    case actCopyPaths:
+    case actSubstitute:
+    case actFileTransfer:
+    case actFetchTree:
+        return {yellowBold, iconDownload};
+    case actQueryPathInfo:
+        return {cyanBold, iconQueryPathInfo};
+    case actVerifyPaths:
+        return {cyanBold, iconVerify};
+    case actOptimiseStore:
+        return {cyanBold, iconOptimise};
+    case actBuild:
+    case actBuilds:
+    case actPostBuildHook:
+        return {yellowBold, iconRunning};
+    case actBuildWaiting:
+        return {blue, iconQueued};
+    case actStringly:
+        if (name == "QueryMissing")
+            return {cyanBold, iconQueryMissing};
+        if (name == "EvaluateFlakeDerivationOutput")
+            return {cyanBold, iconEvaluate};
+        if (name == "LockFlake")
+            return {cyanBold, iconLock};
+        if (name == "HashSourcePath")
+            return {cyanBold, iconHash};
+        if (name == "CopySourcePath")
+            return {yellowBold, iconTransferTo};
+        if (name == "FindGCRoots" || name == "FindGarbage")
+            return {cyanBold, iconFindGarbage};
+        if (name == "CollectGarbage" || name == "DeleteGarbage" || name == "DeleteUnusedLinks" || name == "AutoGC")
+            return {redBold, iconCollectGarbage};
+        return {yellowBold, iconGenericActivity};
+    case actRealise:
+    case actUnknown:
+        return {yellowBold, iconGenericActivity};
+    }
+    return {yellowBold, iconGenericActivity};
+}
+
+} // namespace style
+
+/* -------------------------------------------------------------------------- */
+/* Stage 1: Pure dependency graph (`DagGraph`, zero UI or Nix activity state) */
+/* -------------------------------------------------------------------------- */
+
+using NodeId = uint32_t;
+
+enum class NodeKind {
+    Build,
+    Substitute,
+};
+
+enum class TerminalState {
+    None,
+    Done,
+    Failed,
+};
+
+struct DagNode
+{
+    NodeKind kind = NodeKind::Build;
+    std::string path;
+    std::string name;
+    TerminalState terminal = TerminalState::None;
+    std::string host;
+    std::string sourceStore;
+    std::string destinationStore;
+    std::optional<ActivityId> copyActId;
+    bool parsed = false;
+    std::vector<NodeId> rawDependencies;
+    std::vector<NodeId> children;
+};
+
+struct DagGraph
+{
+    std::vector<DagNode> nodes;
+    std::unordered_map<std::string, NodeId> pathToId;
+    std::string_view lastCopyArrow;
+    uint64_t expectedSubstitutes = 0;
+    bool workPending = false;
+    bool quit = false;
+
+    std::optional<NodeId> find(const std::string & path) const
+    {
+        auto entry = pathToId.find(path);
+        return entry == pathToId.end() ? std::nullopt : std::optional<NodeId>{entry->second};
+    }
+
+    std::pair<NodeId, bool> ensureNode(const std::string & path, NodeKind kind)
+    {
+        auto [entry, inserted] = pathToId.try_emplace(path, (NodeId) nodes.size());
+        if (inserted) {
+            DagNode node;
+            node.kind = kind;
+            node.path = path;
+            node.name = std::string(
+                kind == NodeKind::Build ? storePathToNameWithoutDrvSuffix(path) : storePathToName(path));
+            nodes.push_back(std::move(node));
+        }
+        return {entry->second, inserted};
+    }
+
+    void setRawDependencies(NodeId nodeId, const std::vector<std::string> & dependencyPaths)
+    {
+        auto & rawDependencies = nodes[nodeId].rawDependencies;
+        rawDependencies.clear();
+        for (const auto & dependencyPath : dependencyPaths) {
+            if (auto dependencyId = find(dependencyPath); dependencyId && *dependencyId != nodeId)
+                rawDependencies.push_back(*dependencyId);
+        }
+    }
+
+    void rebuild()
+    {
+        const size_t nodeCount = nodes.size();
+        std::vector<std::vector<NodeId>> direct(nodeCount);
+        {
+            std::vector<uint8_t> seen(nodeCount, 0);
+            for (NodeId nodeId = 0; nodeId < nodeCount; ++nodeId) {
+                auto & dependencies = direct[nodeId];
+                for (NodeId dependency : nodes[nodeId].rawDependencies) {
+                    if (dependency < nodeCount && dependency != nodeId && !seen[dependency]) {
+                        seen[dependency] = 1;
+                        dependencies.push_back(dependency);
+                    }
+                }
+                for (NodeId dependency : dependencies)
+                    seen[dependency] = 0;
+            }
+        }
+
+        /* Transitive reduction collapses redundant direct edges in diamond-heavy
+           nixpkgs closures while keeping the graph fast on very large builds. */
+        std::vector<uint8_t> indirect(nodeCount, 0);
+        std::vector<NodeId> queue;
+
+        for (NodeId nodeId = 0; nodeId < nodeCount; ++nodeId) {
+            auto & children = nodes[nodeId].children;
+            children.clear();
+            const auto & dependencies = direct[nodeId];
+            if (nodeCount > 512 || dependencies.size() <= 1) {
+                children = dependencies;
+                continue;
+            }
+            queue.clear();
+            for (NodeId dependency : dependencies) {
+                for (NodeId child : direct[dependency]) {
+                    if (child != nodeId && !indirect[child]) {
+                        indirect[child] = 1;
+                        queue.push_back(child);
+                    }
+                }
+            }
+            for (size_t queueIndex = 0; queueIndex < queue.size(); ++queueIndex) {
+                for (NodeId child : direct[queue[queueIndex]]) {
+                    if (child != nodeId && !indirect[child]) {
+                        indirect[child] = 1;
+                        queue.push_back(child);
+                    }
+                }
+            }
+            for (NodeId dependency : dependencies) {
+                if (!indirect[dependency])
+                    children.push_back(dependency);
+            }
+            for (NodeId visitedId : queue)
+                indirect[visitedId] = 0;
+        }
+    }
+};
+
+/* -------------------------------------------------------------------------- */
+/* Pure formatting primitives (value structs, zero Nix logger/DAG coupling)   */
+/* -------------------------------------------------------------------------- */
+
+static std::string formatElapsed(std::chrono::steady_clock::duration elapsed)
+{
+    return elapsed >= std::chrono::seconds(1) ? fmt(" %s %s", style::iconElapsed, renderDuration(elapsed)) : "";
+}
+
+static std::string renderColoredSizes(uint64_t done, uint64_t expected, bool active)
+{
+    if (!active && done == expected) {
+        auto unit = getSizeUnit((int64_t) done);
+        return fmt(
+            "%s%s" ANSI_NORMAL " %s%ciB" ANSI_NORMAL,
+            style::greenBold,
+            renderSizeWithoutUnit((int64_t) done, unit),
+            style::green,
+            getSizeUnitSuffix(unit));
+    }
+    if (auto unit = getCommonSizeUnit({(int64_t) done, (int64_t) expected}))
+        return fmt(
+            "%s%s" ANSI_NORMAL ANSI_FAINT "/" ANSI_NORMAL "%s%s" ANSI_NORMAL " %s%ciB" ANSI_NORMAL,
+            style::yellowBold,
+            renderSizeWithoutUnit((int64_t) done, *unit),
+            style::greenBold,
+            renderSizeWithoutUnit((int64_t) expected, *unit),
+            style::green,
+            getSizeUnitSuffix(*unit));
+    auto doneUnit = getSizeUnit((int64_t) done);
+    auto expectedUnit = getSizeUnit((int64_t) expected);
+    return fmt(
+        "%s%s" ANSI_NORMAL " %s%ciB" ANSI_NORMAL ANSI_FAINT "/" ANSI_NORMAL "%s%s" ANSI_NORMAL " %s%ciB" ANSI_NORMAL,
+        style::yellowBold,
+        renderSizeWithoutUnit((int64_t) done, doneUnit),
+        style::yellow,
+        getSizeUnitSuffix(doneUnit),
+        style::greenBold,
+        renderSizeWithoutUnit((int64_t) expected, expectedUnit),
+        style::green,
+        getSizeUnitSuffix(expectedUnit));
+}
+
+struct TransferView
+{
+    std::string_view color;
+    std::string_view name;
+    std::string_view source;
+    std::string_view destination;
+    std::string_view fallbackHost;
+    uint64_t done = 0;
+    uint64_t expected = 0;
+    std::string_view badge;
+    std::optional<std::chrono::steady_clock::duration> elapsed;
+};
+
+static std::string formatTransfer(const TransferView & transfer)
+{
+    bool hasEndpoints = !transfer.source.empty() && !transfer.destination.empty();
+    std::string_view arrow =
+        hasEndpoints ? style::transferArrow(transfer.source, transfer.destination) : style::iconDownload;
+    std::string result = fmt("%s%s %s" ANSI_NORMAL, transfer.color, arrow, transfer.name);
+    if (hasEndpoints)
+        result += " (" + style::formatTransfer(transfer.source, transfer.destination) + ")";
+    else if (!transfer.fallbackHost.empty())
+        result += " (" + style::formatUri(transfer.fallbackHost) + ")";
+    result += transfer.badge;
+    if (transfer.expected > 0)
+        result += " " + renderColoredSizes(transfer.done, transfer.expected, true);
+    if (transfer.elapsed)
+        result += formatElapsed(*transfer.elapsed);
+    return result;
+}
+
+struct CountGroup
+{
+    std::string_view color;
+    std::string_view symbol;
+    std::string_view substituteArrow;
+    std::optional<uint64_t> builds;
+    std::optional<uint64_t> substitutes;
+};
+
+static std::string formatCountGroup(const CountGroup & group)
+{
+    std::string result = fmt("%s%s", group.color, group.symbol);
+    if (group.builds)
+        result += fmt(" %d", *group.builds);
+    if (group.substitutes)
+        result += fmt(" %s %d", group.substituteArrow, *group.substitutes);
+    result += ANSI_NORMAL;
+    return result;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Pure flat-tree layout (`TreeItem` + `renderTree`, zero domain knowledge)   */
+/* -------------------------------------------------------------------------- */
+
+struct TreeNodeItem
+{
+    NodeId nodeId = 0;
+    bool isRef = false;
+    bool collapsible = false;
+};
+
+struct TreeDetailItem
+{
+    std::string_view stemColor = style::blue;
+    std::string text;
+};
+
+struct TreeTransferItem
+{
+    std::string_view stemColor = style::blue;
+    std::string text;
+};
+
+struct TreeItem
+{
+    std::variant<TreeNodeItem, TreeDetailItem, TreeTransferItem> payload;
+    size_t descendantCount = 0; // total descendants immediately following this item in preorder
+};
+
+/**
+ * Render a flat preorder `TreeItem` forest into terminal lines within `budget`,
+ * collapsing queued single-child chains only as needed and invoking `formatNode`
+ * lazily for lines that actually fit on screen.
+ */
+static std::vector<std::string>
+renderTree(std::span<const TreeItem> items, size_t budget, auto && formatNode)
+{
+    std::vector<std::string> lines;
+    const std::string verticalPipe = fmt("%s%s " ANSI_NORMAL, style::blue, style::boxHeavyVertical);
+
+    auto singleNodeItem = [](std::span<const TreeItem> span) -> const TreeNodeItem * {
+        if (span.empty() || 1 + span[0].descendantCount != span.size())
+            return nullptr;
+        return std::get_if<TreeNodeItem>(&span[0].payload);
+    };
+
+    auto emitSlice =
+        [&](this auto && self, std::span<const TreeItem> slice, const std::string & prefix, bool isTop) -> void {
+        std::vector<size_t> siblings;
+        for (size_t offset = 0; offset < slice.size(); offset += 1 + slice[offset].descendantCount)
+            siblings.push_back(offset);
+
+        for (size_t siblingIndex = 0; siblingIndex < siblings.size() && lines.size() < budget; ++siblingIndex) {
+            size_t remaining = siblings.size() - siblingIndex;
+            if (lines.size() + 1 == budget && remaining > 1) {
+                lines.push_back(
+                    isTop ? fmt(ANSI_FAINT "%s and %d more roots" ANSI_NORMAL, style::ellipsis, remaining)
+                          : fmt("%s%s%s%s" ANSI_NORMAL ANSI_FAINT "%s and %d more" ANSI_NORMAL,
+                                prefix,
+                                style::blue,
+                                style::boxHeavyUpRight,
+                                style::boxHeavyHorizontal,
+                                style::ellipsis,
+                                remaining));
+                break;
+            }
+
+            const auto & item = slice[siblings[siblingIndex]];
+            const auto children = slice.subspan(siblings[siblingIndex] + 1, item.descendantCount);
+            const bool isLast = siblingIndex + 1 == siblings.size();
+
+            std::visit(
+                overloaded{
+                    [&](const TreeDetailItem & detail) {
+                        lines.push_back(fmt(
+                            "%s%s%s " ANSI_NORMAL ANSI_FAINT "%s" ANSI_NORMAL,
+                            prefix,
+                            detail.stemColor,
+                            (!isLast && lines.size() + 1 < budget) ? style::boxHeavyVertical : style::boxHeavyUp,
+                            detail.text));
+                    },
+                    [&](const TreeTransferItem & transfer) {
+                        lines.push_back(fmt(
+                            "%s%s%s%s" ANSI_NORMAL "%s",
+                            prefix,
+                            transfer.stemColor,
+                            (!isLast && lines.size() + 1 < budget) ? style::boxHeavyVerticalRight
+                                                                   : style::boxHeavyUpRight,
+                            style::boxHeavyHorizontal,
+                            transfer.text));
+                    },
+                    [&](const TreeNodeItem & nodeItem) {
+                        size_t leadLeaves = 0;
+                        bool hasNodeChild = false;
+                        for (size_t offset = 0; offset < children.size();
+                             offset += 1 + children[offset].descendantCount) {
+                            if (std::holds_alternative<TreeNodeItem>(children[offset].payload)) {
+                                hasNodeChild = true;
+                                break;
+                            }
+                            leadLeaves++;
+                        }
+
+                        std::string line = prefix;
+                        if (!isTop)
+                            line += fmt(
+                                "%s%s%s" ANSI_NORMAL,
+                                style::blue,
+                                isLast ? style::boxHeavyUpRight : style::boxHeavyVerticalRight,
+                                style::boxHeavyHorizontal);
+                        line += formatNode(
+                            nodeItem.nodeId, nodeItem.isRef, hasNodeChild && lines.size() + 1 + leadLeaves >= budget);
+                        lines.push_back(std::move(line));
+
+                        if (children.empty())
+                            return;
+
+                        std::string childPrefix = isTop ? "" : prefix + (isLast ? "  " : verticalPipe);
+
+                        /* Collapse queued single-child hops only as needed so the remaining subtree fits. */
+                        auto current = children;
+                        size_t skipped = 0;
+                        if (nodeItem.collapsible) {
+                            while (lines.size() + (skipped > 0 ? 1 : 0) + current.size() > budget) {
+                                const auto * childNode = singleNodeItem(current);
+                                if (!childNode || !childNode->collapsible)
+                                    break;
+                                auto next = current.subspan(1, current[0].descendantCount);
+                                if (!singleNodeItem(next))
+                                    break;
+                                current = next;
+                                skipped++;
+                            }
+                        }
+                        if (skipped > 0 && lines.size() + 1 < budget)
+                            lines.push_back(fmt(
+                                "%s%s" ANSI_FAINT "%s %d intermediate" ANSI_NORMAL,
+                                childPrefix,
+                                verticalPipe,
+                                style::ellipsis,
+                                skipped));
+
+                        self(current, childPrefix, false);
+                    },
+                },
+                item.payload);
+        }
+    };
+
+    emitSlice(items, "", true);
+    return lines;
+}
+
+/**
+ * A nom-inspired dependency-tree progress indicator (`--log-format tui-tree`).
+ *
+ * - Populates queued builds and substitutions upfront from `queryMissing()`
+ *   (via `notifyProgressBarMissing()`).
+ * - Resolves `.drv` build and substitution edges off-thread, applying
+ *   transitive reduction so diamond-heavy closures stay compact.
+ * - Folds remote-builder hook stages, build-slot waits, post-build hooks,
+ *   and cache queries inline onto their respective DAG nodes.
+ * - Keeps the top target node pinned to the very first line of the frame
+ *   (any non-DAG activities render below the tree, right above the summary).
+ * - Reuses `ProgressIndicator`'s interactive keys and `nix ps` stats.
+ */
+class TreeProgressIndicator final : public ProgressIndicator
+{
+    Sync<DagGraph> dag_;
+    std::condition_variable dagCondition;
+    std::thread dagThread;
+
+    static constexpr size_t maxCachedInputDrvs = 512;
+    static constexpr size_t maxQueriedSubstituteRefs = 2048;
+
+    size_t getMaxHeightPercent() const override
+    {
+        return 40;
+    }
+
+    size_t getMinLines() const override
+    {
+        return 10;
+    }
+
+    void logActivity(State & state, Verbosity level, ActInfo & act) noexcept override
+    {
+        /* Keep the scrollback above the top tree node clean; active operations
+           render inside the live frame. Still print when paused (e.g. prompts). */
+        if (!state.active || state.isPaused())
+            ProgressBarBase::logActivity(state, level, act);
+    }
+
+    void onActivityStarted(State & state, const ActInfo & act) override
+    {
+        bool wake = false;
+        if (act.type == actBuild && act.drvPath) {
+            auto dag(dag_.lock());
+            auto [nodeId, inserted] = dag->ensureNode(*act.drvPath, NodeKind::Build);
+            dag->nodes[nodeId].terminal = TerminalState::None;
+            if (inserted)
+                dag->rebuild();
+            if (!dag->nodes[nodeId].parsed) {
+                dag->workPending = true;
+                wake = true;
+            }
+        } else if (act.type == actSubstitute && act.storePath) {
+            auto dag(dag_.lock());
+            auto [nodeId, inserted] = dag->ensureNode(*act.storePath, NodeKind::Substitute);
+            dag->nodes[nodeId].terminal = TerminalState::None;
+            if (!act.substituter.empty())
+                dag->nodes[nodeId].host = act.substituter;
+            if (inserted)
+                dag->rebuild();
+            if (!dag->nodes[nodeId].parsed) {
+                dag->workPending = true;
+                wake = true;
+            }
+        } else if (
+            act.type == actCopyPath && act.storePath && !hasAncestor(state, actBuild, act.parent)
+            && !hasAncestor(state, actSubstitute, act.parent)) {
+            auto dag(dag_.lock());
+            if (!act.srcStore.empty() && !act.dstStore.empty())
+                dag->lastCopyArrow = style::transferArrow(act.srcStore, act.dstStore);
+            if (auto nodeId = dag->find(*act.storePath)) {
+                auto & node = dag->nodes[*nodeId];
+                node.terminal = TerminalState::None;
+                if (!act.srcStore.empty())
+                    node.sourceStore = act.srcStore;
+                if (!act.dstStore.empty())
+                    node.destinationStore = act.dstStore;
+            }
+        }
+        if (wake)
+            dagCondition.notify_one();
+    }
+
+    void onActivityStopped(State & state, ActivityId actId, const ActInfo & act) override
+    {
+        auto markStopped = [&](const std::string & path) {
+            auto dag(dag_.lock());
+            if (auto nodeId = dag->find(path))
+                dag->nodes[*nodeId].terminal = act.actFailed ? TerminalState::Failed : TerminalState::Done;
+        };
+
+        if (act.type == actBuild && act.drvPath)
+            markStopped(*act.drvPath);
+        else if (act.type == actSubstitute && act.storePath)
+            markStopped(*act.storePath);
+        else if (
+            act.type == actCopyPath && act.storePath && !hasAncestor(state, actBuild, act.parent)
+            && !hasAncestor(state, actSubstitute, act.parent))
+            markStopped(*act.storePath);
+        else if (act.type == actCopyPaths) {
+            auto dag(dag_.lock());
+            for (auto & node : dag->nodes) {
+                if (node.copyActId == actId && node.terminal == TerminalState::None)
+                    node.terminal = TerminalState::Done;
+            }
+        }
+    }
+
+    void onCopyPathsGraph(
+        ActivityId actId,
+        const std::string & sourceStore,
+        const std::string & destinationStore,
+        const nlohmann::json & refs) override
+    {
+        auto dag(dag_.lock());
+        if (!sourceStore.empty() && !destinationStore.empty())
+            dag->lastCopyArrow = style::transferArrow(sourceStore, destinationStore);
+        for (const auto & [path, _] : refs.items()) {
+            NodeId nodeId = dag->ensureNode(path, NodeKind::Substitute).first;
+            auto & node = dag->nodes[nodeId];
+            node.terminal = TerminalState::None;
+            node.parsed = true;
+            node.sourceStore = sourceStore;
+            node.destinationStore = destinationStore;
+            node.copyActId = actId;
+        }
+        for (const auto & [path, dependencyArray] : refs.items()) {
+            NodeId nodeId = *dag->find(path);
+            auto & rawDependencies = dag->nodes[nodeId].rawDependencies;
+            rawDependencies.clear();
+            if (dependencyArray.is_array()) {
+                for (const auto & dependency : dependencyArray) {
+                    if (dependency.is_string()) {
+                        if (auto dependencyId = dag->find(dependency.get<std::string>());
+                            dependencyId && *dependencyId != nodeId)
+                            rawDependencies.push_back(*dependencyId);
+                    }
+                }
+            }
+        }
+        dag->rebuild();
+    }
+
+    void dagThreadMain()
+    {
+        /* Thread-local cache mapping input .drv paths to their output store paths. */
+        std::unordered_map<std::string, std::vector<std::string>> drvOutputsCache;
+        size_t queriedSubstituteCount = 0;
+
+        while (true) {
+            {
+                auto dag(dag_.lock());
+                dag.wait(dagCondition, [&] { return dag->quit || dag->workPending; });
+                if (dag->quit)
+                    return;
+                dag->workPending = false;
+            }
+
+            std::shared_ptr<Store> store;
+            std::vector<std::string> buildBatch;
+            std::vector<std::string> substituteBatch;
+            std::unordered_set<std::string> buildSet;
+            std::unordered_set<std::string> substituteSet;
+            {
+                /* Drain progressBarMissing WITHOUT holding dag_ (prevents ABBA deadlock). */
+                std::vector<std::string> newWillBuild;
+                std::vector<std::string> newWillSubstitute;
+                uint64_t newExpectedSubstitutes = 0;
+                {
+                    auto missing(progressBarMissing->lock());
+                    store = missing->store.lock();
+                    newWillBuild = std::exchange(missing->willBuild, {});
+                    newWillSubstitute = std::exchange(missing->willSubstitute, {});
+                    newExpectedSubstitutes = std::exchange(missing->expectedSubstitutes, 0);
+                }
+
+                auto dag(dag_.lock());
+                dag->expectedSubstitutes += newExpectedSubstitutes;
+                bool anyInserted = false;
+                for (const auto & drvPath : newWillBuild)
+                    anyInserted |= dag->ensureNode(drvPath, NodeKind::Build).second;
+                for (const auto & substitutePath : newWillSubstitute)
+                    anyInserted |= dag->ensureNode(substitutePath, NodeKind::Substitute).second;
+
+                for (const auto & node : dag->nodes) {
+                    if (node.kind == NodeKind::Build) {
+                        buildSet.insert(node.path);
+                        if (!node.parsed)
+                            buildBatch.push_back(node.path);
+                    } else {
+                        substituteSet.insert(node.path);
+                        if (!node.parsed && queriedSubstituteCount + substituteBatch.size() < maxQueriedSubstituteRefs)
+                            substituteBatch.push_back(node.path);
+                    }
+                }
+                if (anyInserted && buildBatch.empty() && substituteBatch.empty())
+                    dag->rebuild();
+            }
+
+            if (buildBatch.empty() && substituteBatch.empty()) {
+                update(*state_.lock());
+                continue;
+            }
+
+            if (!store)
+                store = progressBarStore->lock()->lock();
+            if (!store)
+                continue;
+
+            std::vector<std::pair<std::string, std::vector<std::string>>> resolvedDependencies;
+
+            /* Query substitution reference edges in one batched RPC (hits warm narinfo cache). */
+            if (!substituteBatch.empty()) {
+                queriedSubstituteCount += substituteBatch.size();
+                try {
+                    StorePathCAMap pathsMap;
+                    for (const auto & substitutePath : substituteBatch)
+                        pathsMap.emplace(store->parseStorePath(substitutePath), std::nullopt);
+                    SubstitutablePathInfos infos;
+                    store->querySubstitutablePathInfos(pathsMap, infos);
+                    for (const auto & [path, info] : infos) {
+                        auto pathString = store->printStorePath(path);
+                        std::vector<std::string> refs;
+                        for (const auto & ref : info.references) {
+                            auto refPath = store->printStorePath(ref);
+                            if (refPath != pathString && substituteSet.contains(refPath))
+                                refs.push_back(std::move(refPath));
+                        }
+                        if (!refs.empty())
+                            resolvedDependencies.emplace_back(std::move(pathString), std::move(refs));
+                    }
+                } catch (...) {
+                }
+            }
+
+            /* Read queued .drv files to link build -> build and build -> substitute edges. */
+            for (const auto & drvPath : buildBatch) {
+                std::vector<std::string> dependencies;
+                try {
+                    auto drv = store->readDerivation(store->parseStorePath(drvPath));
+                    dependencies.reserve(drv.inputDrvs.map.size());
+
+                    if (!substituteSet.empty()) {
+                        for (const auto & inputSource : drv.inputSrcs) {
+                            auto inputSourcePath = store->printStorePath(inputSource);
+                            if (substituteSet.contains(inputSourcePath))
+                                dependencies.push_back(std::move(inputSourcePath));
+                        }
+                    }
+
+                    for (const auto & [dependency, _] : drv.inputDrvs.map) {
+                        auto dependencyPath = store->printStorePath(dependency);
+                        if (buildSet.contains(dependencyPath)) {
+                            dependencies.push_back(std::move(dependencyPath));
+                            continue;
+                        }
+                        if (substituteSet.empty())
+                            continue;
+
+                        const std::vector<std::string> * outPaths = nullptr;
+                        if (auto entry = drvOutputsCache.find(dependencyPath); entry != drvOutputsCache.end()) {
+                            outPaths = &entry->second;
+                        } else if (drvOutputsCache.size() < maxCachedInputDrvs) {
+                            std::vector<std::string> outputs;
+                            try {
+                                auto dependencyDrv = store->readDerivation(dependency);
+                                for (const auto & [_, outAndPath] : dependencyDrv.outputsAndOptPaths(*store)) {
+                                    if (outAndPath.second)
+                                        outputs.push_back(store->printStorePath(*outAndPath.second));
+                                }
+                            } catch (...) {
+                            }
+                            outPaths = &drvOutputsCache.emplace(dependencyPath, std::move(outputs)).first->second;
+                        }
+
+                        if (outPaths) {
+                            for (const auto & outPath : *outPaths) {
+                                if (substituteSet.contains(outPath))
+                                    dependencies.push_back(outPath);
+                            }
+                        }
+                    }
+                } catch (...) {
+                }
+                if (!dependencies.empty())
+                    resolvedDependencies.emplace_back(drvPath, std::move(dependencies));
+            }
+
+            {
+                auto dag(dag_.lock());
+                for (const auto & path : buildBatch)
+                    if (auto nodeId = dag->find(path))
+                        dag->nodes[*nodeId].parsed = true;
+                for (const auto & path : substituteBatch)
+                    if (auto nodeId = dag->find(path))
+                        dag->nodes[*nodeId].parsed = true;
+                for (const auto & [path, dependencies] : resolvedDependencies)
+                    if (auto nodeId = dag->find(path))
+                        dag->setRawDependencies(*nodeId, dependencies);
+                dag->rebuild();
+            }
+
+            update(*state_.lock());
+        }
+    }
+
+public:
+
+    TreeProgressIndicator(bool isTTY)
+        : ProgressIndicator(isTTY)
+    {
+    }
+
+    ~TreeProgressIndicator()
+    {
+        stop();
+        {
+            progressBarMissing->lock()->onNotify = nullptr;
+        }
+        if (dagThread.joinable()) {
+            dag_.lock()->quit = true;
+            dagCondition.notify_one();
+            dagThread.join();
+        }
+    }
+
+    void startDagThread()
+    {
+        if (!isTTY)
+            return;
+
+        bool hasPending = false;
+        {
+            auto missing(progressBarMissing->lock());
+            missing->onNotify = [this]() {
+                dag_.lock()->workPending = true;
+                dagCondition.notify_one();
+            };
+            hasPending = !missing->willBuild.empty() || !missing->willSubstitute.empty();
+        }
+        if (hasPending)
+            dag_.lock()->workPending = true;
+
+        dagThread = std::thread([this]() {
+            try {
+                dagThreadMain();
+            } catch (...) {
+                ignoreExceptionInDestructor();
+            }
+        });
+    }
+
+protected:
+
+    /* ---------------------------------------------------------------------- */
+    /* Stage 2: Typed frame view model (`NodeState` variant + `Frame`)        */
+    /* ---------------------------------------------------------------------- */
+
+    struct RunningBuild
+    {
+        const ActInfo * act;
+        const ActiveBuilds::Build * activeBuild = nullptr;
+    };
+
+    struct WaitingBuild
+    {
+        const ActInfo * act;
+    };
+
+    struct RunningTransfer
+    {
+        const ActInfo * act;
+        uint64_t done = 0;
+        uint64_t expected = 0;
+        std::string source;
+        std::string destination;
+    };
+
+    struct QueuedNode
+    {
+    };
+
+    struct FailedNode
+    {
+    };
+
+    struct DoneNode
+    {
+    };
+
+    using NodeState = std::variant<RunningBuild, WaitingBuild, RunningTransfer, QueuedNode, FailedNode, DoneNode>;
+
+    struct NodeView
+    {
+        NodeState state = DoneNode{};
+        std::vector<std::string> detailLines;
+        std::vector<const ActInfo *> buildTransfers;
+        bool hasRunning = false;
+        bool hasFailed = false;
+        size_t visibleParents = 0;
+
+        bool visible() const
+        {
+            return !std::holds_alternative<DoneNode>(state);
+        }
+
+        bool isRunning() const
+        {
+            return std::holds_alternative<RunningBuild>(state) || std::holds_alternative<RunningTransfer>(state);
+        }
+
+        bool isWaiting() const
+        {
+            return std::holds_alternative<WaitingBuild>(state);
+        }
+
+        bool isQueued() const
+        {
+            return std::holds_alternative<QueuedNode>(state);
+        }
+
+        bool isFailed() const
+        {
+            return std::holds_alternative<FailedNode>(state);
+        }
+
+        bool collapsible() const
+        {
+            return isQueued() && hasRunning;
+        }
+
+        std::string_view stemColor() const
+        {
+            if (isRunning())
+                return style::yellowBold;
+            else if (isFailed())
+                return style::redBold;
+            else
+                return style::blue;
+        }
+
+        std::optional<std::chrono::steady_clock::time_point> startTime() const
+        {
+            return std::visit(
+                overloaded{
+                    [](const RunningBuild & running) -> std::optional<std::chrono::steady_clock::time_point> {
+                        return running.act->startTime;
+                    },
+                    [](const WaitingBuild & waiting) -> std::optional<std::chrono::steady_clock::time_point> {
+                        return waiting.act->startTime;
+                    },
+                    [](const RunningTransfer & transfer) -> std::optional<std::chrono::steady_clock::time_point> {
+                        return transfer.act->startTime;
+                    },
+                    [](const auto &) -> std::optional<std::chrono::steady_clock::time_point> { return std::nullopt; },
+                },
+                state);
+        }
+    };
+
+    struct Frame
+    {
+        std::chrono::steady_clock::time_point now;
+        std::string_view substituteArrow = style::iconDownload;
+        std::vector<NodeView> nodes;
+        std::vector<const ActInfo *> nonDagActs;
+        size_t activeBuildCount = 0;
+        size_t activeSubstituteCount = 0;
+        size_t activeCopyCount = 0;
+    };
+
+    static const ActiveBuilds::Build * getActiveBuild(const ActiveBuilds & activeBuilds, const ActInfo & act)
+    {
+        if (!act.drvPath || !act.machineName.empty())
+            return nullptr;
+        auto entry = activeBuilds.builds.find(*act.drvPath);
+        return entry == activeBuilds.builds.end() ? nullptr : &entry->second;
+    }
+
+    static Frame collectFrame(
+        State & state,
+        const DagGraph & dag,
+        const ActiveBuilds & activeBuilds,
+        std::chrono::steady_clock::time_point now,
+        std::chrono::milliseconds & nextWakeup)
+    {
+        struct ScratchTransfer
+        {
+            uint64_t done = 0;
+            uint64_t expected = 0;
+            std::string source;
+            std::string destination;
+        };
+
+        const size_t nodeCount = dag.nodes.size();
+        Frame frame{.now = now};
+        frame.nodes.resize(nodeCount);
+
+        std::vector<const ActInfo *> activeAct(nodeCount, nullptr);
+        std::vector<ScratchTransfer> transfers(nodeCount);
+        std::vector<uint8_t> hasActiveChild(nodeCount, 0);
+        const ActInfo * firstActiveCopy = nullptr;
+
+        for (auto & [_, act] : state.activitiesByType[actBuild].its) {
+            if (act->visible && act->drvPath) {
+                frame.activeBuildCount++;
+                if (auto nodeId = dag.find(*act->drvPath))
+                    activeAct[*nodeId] = &*act;
+            }
+        }
+
+        for (auto & [_, act] : state.activitiesByType[actSubstitute].its) {
+            if (act->visible && act->storePath) {
+                frame.activeSubstituteCount++;
+                if (auto nodeId = dag.find(*act->storePath))
+                    activeAct[*nodeId] = &*act;
+            }
+        }
+
+        bool hasStandaloneCopyPath = false;
+        {
+            auto addTransfer = [&](NodeId nodeId, const ActInfo & copyAct) {
+                auto & transfer = transfers[nodeId];
+                transfer.done += copyAct.done;
+                transfer.expected += copyAct.expected;
+                if (transfer.source.empty() && !copyAct.srcStore.empty())
+                    transfer.source = copyAct.srcStore;
+                if (transfer.destination.empty() && !copyAct.dstStore.empty())
+                    transfer.destination = copyAct.dstStore;
+            };
+
+            for (auto & [_, act] : state.activitiesByType[actCopyPath].its) {
+                if (auto * substituteAct = findAncestor(state, actSubstitute, act->parent);
+                    substituteAct && substituteAct->storePath) {
+                    if (auto nodeId = dag.find(*substituteAct->storePath))
+                        addTransfer(*nodeId, *act);
+                } else if (auto * buildAct = findAncestor(state, actBuild, act->parent); buildAct && buildAct->drvPath) {
+                    if (auto nodeId = dag.find(*buildAct->drvPath))
+                        frame.nodes[*nodeId].buildTransfers.push_back(&*act);
+                } else if (act->visible) {
+                    hasStandaloneCopyPath = true;
+                    if (act->storePath) {
+                        if (auto nodeId = dag.find(*act->storePath)) {
+                            activeAct[*nodeId] = &*act;
+                            frame.activeCopyCount++;
+                            if (!firstActiveCopy)
+                                firstActiveCopy = &*act;
+                            addTransfer(*nodeId, *act);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (auto & act : state.activities) {
+            if (!act.visible || act.type == actBuild || act.type == actSubstitute)
+                continue;
+            if (act.type == actCopyPath) {
+                if (findAncestor(state, actSubstitute, act.parent) || findAncestor(state, actBuild, act.parent))
+                    continue;
+                if (act.storePath && dag.find(*act.storePath))
+                    continue;
+            }
+
+            if (auto * buildAct = findAncestor(state, actBuild, act.parent); buildAct && buildAct->drvPath) {
+                if (auto nodeId = dag.find(*buildAct->drvPath)) {
+                    auto & nodeView = frame.nodes[*nodeId];
+                    hasActiveChild[*nodeId] = 1;
+                    if (act.type == actCopyPaths && act.expected > 0) {
+                        if (!nodeView.detailLines.empty())
+                            nodeView.detailLines.back() += fmt(" (%d/%d)", act.done, act.expected);
+                        else if (!act.s.empty())
+                            nodeView.detailLines.push_back(
+                                fmt("%s (%d/%d)", filterANSIEscapes(act.s, true), act.done, act.expected));
+                    } else if (!act.s.empty()) {
+                        nodeView.detailLines.push_back(filterANSIEscapes(act.s, true));
+                    }
+                }
+                continue;
+            }
+
+            if ((act.type == actPostBuildHook || act.type == actBuildWaiting) && act.drvPath) {
+                if (auto nodeId = dag.find(*act.drvPath)) {
+                    if (act.type == actPostBuildHook)
+                        hasActiveChild[*nodeId] = 1;
+                    if (!act.s.empty())
+                        frame.nodes[*nodeId].detailLines.push_back(filterANSIEscapes(act.s, true));
+                    continue;
+                }
+            }
+
+            if (act.type == actQueryPathInfo && act.storePath) {
+                if (auto nodeId = dag.find(*act.storePath)) {
+                    if (!act.s.empty())
+                        frame.nodes[*nodeId].detailLines.push_back(filterANSIEscapes(act.s, true));
+                    continue;
+                }
+            }
+
+            if (act.type == actCopyPaths && (hasStandaloneCopyPath || act.hasGraph))
+                continue;
+            if (act.s.empty())
+                continue;
+            if (act.type != actFileTransfer && act.type != actCopyPath && act.startTime + otherActivityDelay > now) {
+                nextWakeup = std::min(
+                    nextWakeup,
+                    std::chrono::duration_cast<std::chrono::milliseconds>(act.startTime + otherActivityDelay - now));
+                continue;
+            }
+            frame.nonDagActs.push_back(&act);
+        }
+        std::ranges::sort(frame.nonDagActs, {}, &ActInfo::startTime);
+
+        /* Materialize each node's typed `NodeState` from live activities + terminal state. */
+        for (NodeId nodeId = 0; nodeId < nodeCount; ++nodeId) {
+            auto & nodeView = frame.nodes[nodeId];
+            if (const auto * act = activeAct[nodeId]) {
+                if (dag.nodes[nodeId].kind == NodeKind::Build) {
+                    const auto * activeBuild = getActiveBuild(activeBuilds, *act);
+                    if (activeBuild || !act->phase.empty() || !act->lastLine.empty() || !act->machineName.empty()
+                        || hasActiveChild[nodeId] || !nodeView.buildTransfers.empty())
+                        nodeView.state = RunningBuild{.act = act, .activeBuild = activeBuild};
+                    else
+                        nodeView.state = WaitingBuild{.act = act};
+                } else {
+                    auto & transfer = transfers[nodeId];
+                    nodeView.state = RunningTransfer{
+                        .act = act,
+                        .done = transfer.done,
+                        .expected = transfer.expected,
+                        .source = std::move(transfer.source),
+                        .destination = std::move(transfer.destination),
+                    };
+                }
+            } else {
+                switch (dag.nodes[nodeId].terminal) {
+                case TerminalState::None:
+                    nodeView.state = QueuedNode{};
+                    break;
+                case TerminalState::Done:
+                    nodeView.state = DoneNode{};
+                    break;
+                case TerminalState::Failed:
+                    nodeView.state = FailedNode{};
+                    break;
+                }
+            }
+        }
+
+        /* Propagate hasRunning / hasFailed up the visible DAG (idempotent OR, cycle-safe). */
+        {
+            std::vector<uint8_t> stateMark(nodeCount, 0); // 0=unvisited, 1=visiting, 2=done
+            auto propagate = [&](this auto && self, NodeId nodeId) -> void {
+                if (stateMark[nodeId] != 0)
+                    return;
+                stateMark[nodeId] = 1;
+                auto & nodeView = frame.nodes[nodeId];
+                nodeView.hasRunning = nodeView.isRunning() || nodeView.isWaiting();
+                nodeView.hasFailed = nodeView.isFailed();
+                for (NodeId child : dag.nodes[nodeId].children) {
+                    if (!frame.nodes[child].visible())
+                        continue;
+                    self(child);
+                    nodeView.hasRunning |= frame.nodes[child].hasRunning;
+                    nodeView.hasFailed |= frame.nodes[child].hasFailed;
+                }
+                stateMark[nodeId] = 2;
+            };
+            for (NodeId nodeId = 0; nodeId < nodeCount; ++nodeId)
+                propagate(nodeId);
+        }
+
+        for (NodeId nodeId = 0; nodeId < nodeCount; ++nodeId) {
+            if (!frame.nodes[nodeId].visible())
+                continue;
+            for (NodeId child : dag.nodes[nodeId].children) {
+                if (frame.nodes[child].visible())
+                    frame.nodes[child].visibleParents++;
+            }
+        }
+
+        /* Pick direction arrow for substitution/copy counts across waiting and summary views. */
+        {
+            auto builds = getActivityStats(state, actBuilds);
+            bool hasBuilds = builds.done || builds.expected || builds.running || builds.failed || frame.activeBuildCount
+                             || std::ranges::any_of(
+                                 dag.nodes, [](const DagNode & node) { return node.kind == NodeKind::Build; });
+            if (!hasBuilds && frame.activeSubstituteCount == 0) {
+                if (firstActiveCopy && !firstActiveCopy->srcStore.empty() && !firstActiveCopy->dstStore.empty())
+                    frame.substituteArrow = style::transferArrow(firstActiveCopy->srcStore, firstActiveCopy->dstStore);
+                else if (!dag.lastCopyArrow.empty())
+                    frame.substituteArrow = dag.lastCopyArrow;
+            }
+        }
+
+        return frame;
+    }
+
+    static void
+    sortNodes(const DagGraph & dag, const Frame & frame, std::vector<NodeId> & nodeIds, bool buildsFirst = false)
+    {
+        auto rank = [&](NodeId nodeId) -> int {
+            const auto & nodeView = frame.nodes[nodeId];
+            if (nodeView.isRunning())
+                return 0;
+            if (nodeView.hasRunning)
+                return 1;
+            if (nodeView.isWaiting())
+                return 2;
+            if (nodeView.hasFailed)
+                return 3;
+            return 4;
+        };
+        std::ranges::sort(nodeIds, [&](NodeId left, NodeId right) {
+            if (buildsFirst && dag.nodes[left].kind != dag.nodes[right].kind)
+                return dag.nodes[left].kind == NodeKind::Build;
+            if (int leftRank = rank(left), rightRank = rank(right); leftRank != rightRank)
+                return leftRank < rightRank;
+            if (auto leftStart = frame.nodes[left].startTime(), rightStart = frame.nodes[right].startTime();
+                leftStart && rightStart && *leftStart != *rightStart)
+                return *leftStart < *rightStart;
+            return dag.nodes[left].name < dag.nodes[right].name;
+        });
+    }
+
+    static std::vector<NodeId> findVisibleRoots(const DagGraph & dag, const Frame & frame)
+    {
+        const size_t nodeCount = dag.nodes.size();
+        std::vector<NodeId> roots;
+        std::vector<uint8_t> reachable(nodeCount, 0);
+        std::vector<NodeId> queue;
+        size_t queueIndex = 0;
+
+        auto drain = [&] {
+            for (; queueIndex < queue.size(); ++queueIndex) {
+                for (NodeId child : dag.nodes[queue[queueIndex]].children) {
+                    if (frame.nodes[child].visible() && !reachable[child]) {
+                        reachable[child] = 1;
+                        queue.push_back(child);
+                    }
+                }
+            }
+        };
+
+        for (NodeId nodeId = 0; nodeId < nodeCount; ++nodeId) {
+            if (frame.nodes[nodeId].visible() && frame.nodes[nodeId].visibleParents == 0) {
+                roots.push_back(nodeId);
+                reachable[nodeId] = 1;
+                queue.push_back(nodeId);
+            }
+        }
+        drain();
+
+        /* Surface any visible cyclic component with no external visible parent. */
+        for (NodeId nodeId = 0; nodeId < nodeCount; ++nodeId) {
+            if (frame.nodes[nodeId].visible() && !reachable[nodeId]) {
+                roots.push_back(nodeId);
+                reachable[nodeId] = 1;
+                queue.push_back(nodeId);
+                drain();
+            }
+        }
+
+        sortNodes(dag, frame, roots, /*buildsFirst=*/true);
+        return roots;
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /* Stage 3: Pure formatters & flat-tree unfold                            */
+    /* ---------------------------------------------------------------------- */
+
+    static std::string formatWaitingSummary(const DagGraph & dag, const Frame & frame, NodeId rootId)
+    {
+        size_t queuedBuilds = 0, queuedSubstitutes = 0, runningBuilds = 0, runningSubstitutes = 0, failedBuilds = 0,
+               failedSubstitutes = 0;
+        {
+            std::vector<uint8_t> seen(dag.nodes.size(), 0);
+            std::vector<NodeId> queue{rootId};
+            seen[rootId] = 1;
+
+            for (size_t queueIndex = 0; queueIndex < queue.size(); ++queueIndex) {
+                for (NodeId child : dag.nodes[queue[queueIndex]].children) {
+                    if (!frame.nodes[child].visible() || seen[child])
+                        continue;
+                    seen[child] = 1;
+                    queue.push_back(child);
+                    const bool isBuild = dag.nodes[child].kind == NodeKind::Build;
+                    std::visit(
+                        overloaded{
+                            [&](const RunningBuild &) { runningBuilds++; },
+                            [&](const WaitingBuild &) { runningBuilds++; },
+                            [&](const RunningTransfer &) { runningSubstitutes++; },
+                            [&](const QueuedNode &) { (isBuild ? queuedBuilds : queuedSubstitutes)++; },
+                            [&](const FailedNode &) { (isBuild ? failedBuilds : failedSubstitutes)++; },
+                            [&](const DoneNode &) {},
+                        },
+                        frame.nodes[child].state);
+                }
+            }
+        }
+
+        std::vector<std::string> parts;
+        auto push = [&](std::string_view color, std::string_view symbol, size_t buildCount, size_t substituteCount) {
+            if (buildCount || substituteCount)
+                parts.push_back(formatCountGroup({
+                    .color = color,
+                    .symbol = symbol,
+                    .substituteArrow = frame.substituteArrow,
+                    .builds = buildCount ? std::optional<uint64_t>{buildCount} : std::nullopt,
+                    .substitutes = substituteCount ? std::optional<uint64_t>{substituteCount} : std::nullopt,
+                }));
+        };
+        push(style::blue, style::iconQueued, queuedBuilds, queuedSubstitutes);
+        push(style::yellow, style::iconRunning, runningBuilds, runningSubstitutes);
+        push(style::redBold, style::iconFailed, failedBuilds, failedSubstitutes);
+        return parts.empty() ? "" : (ANSI_FAINT " waiting for " ANSI_NORMAL + concatStringsSep(" ", parts));
+    }
+
+    static std::string formatNodeRef(const DagNode & node, const NodeView & nodeView)
+    {
+        std::string_view color = nodeView.isRunning()  ? style::yellowBold
+                                 : nodeView.isFailed() ? style::redBold
+                                 : !nodeView.visible() ? style::green
+                                                       : style::blue;
+        return fmt("%s%s %s" ANSI_NORMAL, color, style::iconRef, node.name);
+    }
+
+    static std::string formatNodeHeader(
+        const DagNode & node,
+        const NodeView & nodeView,
+        std::chrono::steady_clock::time_point now,
+        std::string_view waitingSuffix)
+    {
+        std::string badge = nodeView.visibleParents > 1
+                                ? fmt(" " ANSI_FAINT "%s%d" ANSI_NORMAL, style::iconInRef, nodeView.visibleParents - 1)
+                                : "";
+
+        return std::visit(
+            overloaded{
+                [&](const RunningBuild & running) {
+                    const auto & act = *running.act;
+                    std::string line = fmt("%s%s %s" ANSI_NORMAL, style::yellowBold, style::iconRunning, node.name);
+                    if (!act.machineName.empty())
+                        line += " on " + style::formatUri(act.machineName);
+                    if (!act.phase.empty())
+                        line += fmt(" " ANSI_BOLD "(%s)" ANSI_NORMAL, act.phase);
+                    line += badge;
+                    if (running.activeBuild) {
+                        auto stats = renderActiveBuildStats(*running.activeBuild);
+                        if (auto program = getLatestProgram(*running.activeBuild))
+                            stats.push_back(*program);
+                        if (!stats.empty())
+                            line += " " ANSI_FAINT "(" + concatStringsSep(", ", stats) + ")" ANSI_NORMAL;
+                        line += formatElapsed(
+                            std::chrono::system_clock::now()
+                            - std::chrono::system_clock::from_time_t(running.activeBuild->info.startTime));
+                    } else {
+                        line += formatElapsed(now - act.startTime);
+                    }
+                    return line;
+                },
+                [&](const WaitingBuild & waiting) {
+                    std::string line = fmt("%s%s %s" ANSI_NORMAL, style::blue, style::iconQueued, node.name) + badge;
+                    line += waitingSuffix;
+                    line += formatElapsed(now - waiting.act->startTime);
+                    return line;
+                },
+                [&](const RunningTransfer & transfer) {
+                    return formatTransfer({
+                        .color = style::yellowBold,
+                        .name = node.name,
+                        .source = !transfer.source.empty() ? transfer.source : node.sourceStore,
+                        .destination = !transfer.destination.empty() ? transfer.destination : node.destinationStore,
+                        .fallbackHost = node.host,
+                        .done = transfer.done,
+                        .expected = transfer.expected,
+                        .badge = badge,
+                        .elapsed = now - transfer.act->startTime,
+                    });
+                },
+                [&](const QueuedNode &) {
+                    std::string_view icon =
+                        node.kind == NodeKind::Build ? style::iconQueued
+                        : (!node.sourceStore.empty() && !node.destinationStore.empty())
+                            ? style::transferArrow(node.sourceStore, node.destinationStore)
+                            : style::iconDownload;
+                    std::string line = fmt("%s%s %s" ANSI_NORMAL, style::blue, icon, node.name) + badge;
+                    line += waitingSuffix;
+                    return line;
+                },
+                [&](const FailedNode &) {
+                    return fmt("%s%s %s failed" ANSI_NORMAL, style::redBold, style::iconFailed, node.name) + badge;
+                },
+                [&](const DoneNode &) {
+                    return fmt("%s%s %s" ANSI_NORMAL, style::green, style::iconDone, node.name);
+                },
+            },
+            nodeView.state);
+    }
+
+    /**
+     * Unfold the visible DAG from `roots` into a flat preorder `TreeItem` forest
+     * where each item's `descendantCount` is its exact subtree height minus 1.
+     */
+    static std::vector<TreeItem> buildDisplayTree(
+        const DagGraph & dag, const Frame & frame, std::span<const NodeId> roots, bool showBuildLogPreview)
+    {
+        std::vector<TreeItem> items;
+        std::vector<uint8_t> expanded(dag.nodes.size(), 0);
+
+        auto emit = [&](this auto && self, NodeId nodeId) -> void {
+            const auto & nodeView = frame.nodes[nodeId];
+            const bool isRef = std::exchange(expanded[nodeId], 1) != 0;
+            const std::string_view stemColor = nodeView.stemColor();
+
+            const size_t itemIndex = items.size();
+            items.push_back(TreeItem{
+                .payload = TreeNodeItem{.nodeId = nodeId, .isRef = isRef, .collapsible = nodeView.collapsible()},
+            });
+            if (isRef)
+                return;
+
+            for (const auto & detailLine : nodeView.detailLines)
+                items.push_back(TreeItem{.payload = TreeDetailItem{.stemColor = stemColor, .text = detailLine}});
+
+            if (const auto * running = std::get_if<RunningBuild>(&nodeView.state);
+                running && showBuildLogPreview && !running->act->lastLine.empty())
+                items.push_back(TreeItem{
+                    .payload = TreeDetailItem{.stemColor = stemColor, .text = running->act->lastLine},
+                });
+
+            for (const auto * copyAct : nodeView.buildTransfers) {
+                items.push_back(TreeItem{
+                    .payload = TreeTransferItem{
+                        .stemColor = stemColor,
+                        .text = formatTransfer({
+                            .color = stemColor,
+                            .name =
+                                copyAct->storePath ? storePathToName(*copyAct->storePath) : std::string_view{copyAct->s},
+                            .source = copyAct->srcStore,
+                            .destination = copyAct->dstStore,
+                            .done = copyAct->done,
+                            .expected = copyAct->expected,
+                        }),
+                    },
+                });
+            }
+
+            std::vector<NodeId> children;
+            for (NodeId child : dag.nodes[nodeId].children)
+                if (frame.nodes[child].visible())
+                    children.push_back(child);
+            sortNodes(dag, frame, children);
+            for (NodeId child : children)
+                self(child);
+
+            items[itemIndex].descendantCount = items.size() - 1 - itemIndex;
+        };
+
+        for (NodeId root : roots)
+            emit(root);
+        return items;
+    }
+
+    static std::vector<std::string> formatFooterLines(const Frame & frame)
+    {
+        std::vector<std::string> footerLines;
+        for (const auto * act : frame.nonDagActs) {
+            if (act->type == actCopyPath && act->storePath && !act->srcStore.empty() && !act->dstStore.empty()) {
+                footerLines.push_back(formatTransfer({
+                    .color = style::yellowBold,
+                    .name = storePathToName(*act->storePath),
+                    .source = act->srcStore,
+                    .destination = act->dstStore,
+                    .done = act->done,
+                    .expected = act->expected,
+                    .elapsed = frame.now - act->startTime,
+                }));
+            } else {
+                auto [iconColor, iconGlyph] = style::activityIcon(act->type, act->activityName);
+                footerLines.push_back(fmt(
+                    "%s%s" ANSI_NORMAL " %s%s%s",
+                    iconColor,
+                    iconGlyph,
+                    act->s,
+                    act->expected ? " " + renderColoredSizes(act->done, act->expected, true) : "",
+                    formatElapsed(frame.now - act->startTime)));
+            }
+        }
+        return footerLines;
+    }
+
+    static std::vector<std::string> formatSummary(State & state, const DagGraph & dag, const Frame & frame)
+    {
+        const std::string dotSeparator = fmt(" " ANSI_FAINT "%s" ANSI_NORMAL " ", style::middleDot);
+        std::vector<std::string> parts;
+
+        /* Builds and substitutions / copies. */
+        {
+            auto builds = getActivityStats(state, actBuilds);
+            auto copyPaths = getActivityStats(state, actCopyPaths);
+
+            uint64_t expectedBuilds = std::max<uint64_t>(
+                builds.expected,
+                std::ranges::count_if(dag.nodes, [](const DagNode & node) { return node.kind == NodeKind::Build; }));
+            uint64_t runningBuilds = std::max<uint64_t>(builds.running, frame.activeBuildCount);
+            bool hasBuilds = builds.done || expectedBuilds || runningBuilds || builds.failed;
+
+            uint64_t expectedSubstitutes = std::max<uint64_t>(copyPaths.expected, dag.expectedSubstitutes);
+            uint64_t runningSubstitutes =
+                std::max<uint64_t>({copyPaths.running, frame.activeSubstituteCount, frame.activeCopyCount});
+            bool hasSubstitutes = copyPaths.done || expectedSubstitutes || runningSubstitutes || copyPaths.failed;
+
+            if (hasBuilds || hasSubstitutes) {
+                uint64_t queuedBuilds = expectedBuilds > builds.done + runningBuilds + builds.failed
+                                            ? expectedBuilds - builds.done - runningBuilds - builds.failed
+                                            : 0;
+                uint64_t queuedSubstitutes =
+                    expectedSubstitutes > copyPaths.done + runningSubstitutes + copyPaths.failed
+                        ? expectedSubstitutes - copyPaths.done - runningSubstitutes - copyPaths.failed
+                        : 0;
+
+                auto maybe = [](bool show, uint64_t value) -> std::optional<uint64_t> {
+                    return show ? std::optional<uint64_t>{value} : std::nullopt;
+                };
+
+                std::vector<std::string> groups{
+                    formatCountGroup({
+                        .color = style::blue,
+                        .symbol = style::iconQueued,
+                        .substituteArrow = frame.substituteArrow,
+                        .builds = maybe(hasBuilds, queuedBuilds),
+                        .substitutes = maybe(hasSubstitutes, queuedSubstitutes),
+                    }),
+                    formatCountGroup({
+                        .color = (runningBuilds || runningSubstitutes) ? style::yellowBold : style::yellow,
+                        .symbol = style::iconRunning,
+                        .substituteArrow = frame.substituteArrow,
+                        .builds = maybe(hasBuilds, runningBuilds),
+                        .substitutes = maybe(hasSubstitutes, runningSubstitutes),
+                    }),
+                    formatCountGroup({
+                        .color = (builds.done || copyPaths.done) ? style::greenBold : style::green,
+                        .symbol = style::iconDone,
+                        .substituteArrow = frame.substituteArrow,
+                        .builds = maybe(hasBuilds, builds.done),
+                        .substitutes = maybe(hasSubstitutes, copyPaths.done),
+                    }),
+                };
+                if (builds.failed || copyPaths.failed)
+                    groups.push_back(formatCountGroup({
+                        .color = style::redBold,
+                        .symbol = style::iconFailed,
+                        .substituteArrow = frame.substituteArrow,
+                        .builds = maybe(builds.failed > 0, builds.failed),
+                        .substitutes = maybe(copyPaths.failed > 0, copyPaths.failed),
+                    }));
+                parts.push_back(concatStringsSep(dotSeparator, groups));
+            }
+        }
+
+        /* Transfer bytes (downloads or store copies). */
+        {
+            auto downloadBytes = getActivityStats(state, actFileTransfer);
+            auto copyBytes = getActivityStats(state, actCopyPath);
+            bool downloadActive =
+                downloadBytes.done < downloadBytes.expected || !state.activitiesByType[actFileTransfer].its.empty();
+            bool copyActive = copyBytes.done < copyBytes.expected || !state.activitiesByType[actCopyPath].its.empty();
+
+            auto addTransfer = [&](std::string_view arrow, uint64_t done, uint64_t expected, bool active) {
+                parts.push_back(fmt(
+                    "%s%s" ANSI_NORMAL " %s",
+                    active ? style::yellowBold : style::greenBold,
+                    arrow,
+                    renderColoredSizes(done, expected, active)));
+            };
+
+            if ((downloadBytes.done || downloadBytes.expected) && (downloadActive || !copyActive)) {
+                addTransfer(style::iconDownload, downloadBytes.done, downloadBytes.expected, downloadActive);
+            } else if (copyBytes.done || copyBytes.expected) {
+                std::string_view arrow = !dag.lastCopyArrow.empty() ? dag.lastCopyArrow : style::iconDownload;
+                for (auto & [_, act] : state.activitiesByType[actCopyPath].its) {
+                    if (!act->srcStore.empty() && !act->dstStore.empty()) {
+                        arrow = style::transferArrow(act->srcStore, act->dstStore);
+                        break;
+                    }
+                }
+                addTransfer(arrow, copyBytes.done, copyBytes.expected, copyActive);
+            }
+        }
+
+        /* Path verification. */
+        if (auto verify = getActivityStats(state, actVerifyPaths); verify.done || verify.expected) {
+            std::vector<std::string> verifyParts{
+                fmt("%s%d/%d" ANSI_NORMAL " verified", style::cyan, verify.done, verify.expected),
+            };
+            if (state.corruptedPaths)
+                verifyParts.push_back(fmt("%s%d" ANSI_NORMAL " corrupted", style::redBold, state.corruptedPaths));
+            if (state.untrustedPaths)
+                verifyParts.push_back(fmt("%s%d" ANSI_NORMAL " untrusted", style::redBold, state.untrustedPaths));
+            parts.push_back(concatStringsSep(dotSeparator, verifyParts));
+        }
+
+        /* Store optimisation. */
+        if (auto optimise = getActivityStats(state, actOptimiseStore); optimise.done || optimise.expected) {
+            parts.push_back(fmt(
+                "%s%d/%d" ANSI_NORMAL " optimised%s%s%s" ANSI_NORMAL " freed",
+                style::cyan,
+                optimise.done,
+                optimise.expected,
+                dotSeparator,
+                style::greenBold,
+                renderSize(state.bytesLinked)));
+        }
+
+        /* Garbage collection. */
+        for (auto & [_, act] : state.activitiesByType[actStringly].its) {
+            if (!act->gc || !act->gc->haveProgress)
+                continue;
+            auto & gc = *act->gc;
+            if (gc.dryRun)
+                parts.push_back(fmt(
+                    "%s%d" ANSI_NORMAL " alive%s%s%d" ANSI_NORMAL " dead",
+                    style::cyan,
+                    gc.alive,
+                    dotSeparator,
+                    style::yellowBold,
+                    gc.deleted));
+            else
+                parts.push_back(fmt(
+                    "%s%d" ANSI_NORMAL " alive%s%s%d" ANSI_NORMAL " deleted%s%s%s" ANSI_NORMAL " freed",
+                    style::cyan,
+                    gc.alive,
+                    dotSeparator,
+                    style::yellowBold,
+                    gc.deleted,
+                    dotSeparator,
+                    style::greenBold,
+                    renderSize(gc.bytesFreed)));
+        }
+
+        return parts;
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /* Stage 5: Imperative frame assembly                                     */
+    /* ---------------------------------------------------------------------- */
+
+    std::vector<std::string> renderSections(
+        State & state,
+        std::chrono::steady_clock::time_point now,
+        std::chrono::milliseconds & nextWakeup,
+        size_t maxLines) override
+    {
+        if (maxLines == 0)
+            return {};
+
+        auto activeBuilds(activeBuilds_.lock());
+        auto dag(dag_.lock());
+
+        auto frame = collectFrame(state, *dag, *activeBuilds, now, nextWakeup);
+        auto roots = findVisibleRoots(*dag, frame);
+        auto summaryParts = formatSummary(state, *dag, frame);
+        auto footerLines = formatFooterLines(frame);
+
+        if (roots.empty() && footerLines.empty() && summaryParts.empty())
+            return {};
+
+        size_t bodyBudget = maxLines > 1 ? maxLines - 1 : 0;
+        size_t treeBudget = bodyBudget;
+        if (!footerLines.empty() && bodyBudget > 0)
+            treeBudget -= roots.empty() ? std::min(footerLines.size(), bodyBudget) : (bodyBudget > 1 ? 1 : 0);
+
+        std::vector<std::string> lines;
+        if (!roots.empty() && treeBudget > 0) {
+            auto tree = buildDisplayTree(*dag, frame, roots, !printBuildLogs);
+            auto formatNode = [&](NodeId nodeId, bool isRef, bool showWaiting) {
+                if (isRef)
+                    return formatNodeRef(dag->nodes[nodeId], frame.nodes[nodeId]);
+                std::string waitingSuffix = showWaiting ? formatWaitingSummary(*dag, frame, nodeId) : "";
+                return formatNodeHeader(dag->nodes[nodeId], frame.nodes[nodeId], frame.now, waitingSuffix);
+            };
+            lines = renderTree(tree, treeBudget, formatNode);
+        }
+
+        if (!footerLines.empty() && lines.size() < bodyBudget) {
+            size_t limit = roots.empty() ? std::min(footerLines.size(), bodyBudget - lines.size()) : 1;
+            for (size_t index = 0; index < limit; ++index) {
+                if (index + 1 == limit && footerLines.size() > limit) {
+                    lines.push_back(
+                        fmt(ANSI_FAINT "%s and %d more" ANSI_NORMAL, style::ellipsis, footerLines.size() - index));
+                    break;
+                }
+                lines.push_back(footerLines[index]);
+            }
+        }
+
+        auto totalElapsed = now - startTime;
+        if (summaryParts.empty() || totalElapsed >= std::chrono::seconds(1))
+            summaryParts.push_back(
+                fmt(ANSI_BOLD "%s %s" ANSI_NORMAL, style::iconElapsed, renderDuration(totalElapsed)));
+        lines.push_back(fmt(
+            ANSI_BOLD "%s" ANSI_NORMAL " %s",
+            style::iconSummary,
+            concatStringsSep(fmt(" " ANSI_FAINT "%s" ANSI_NORMAL " ", style::boxLightVertical), summaryParts)));
+
+        if (!state.activities.empty())
+            nextWakeup = std::min(nextWakeup, std::chrono::milliseconds(1000));
+
+        return lines;
+    }
+};
+
 } // namespace
 
 std::unique_ptr<Logger> makeProgressBar()
@@ -2141,9 +4039,38 @@ std::unique_ptr<Logger> makeProgressIndicator()
     return logger;
 }
 
+std::unique_ptr<Logger> makeTreeProgressIndicator()
+{
+    auto logger = std::make_unique<TreeProgressIndicator>(isTTY());
+    logger->start();
+    logger->startInput();
+    logger->startActiveBuildsThread();
+    logger->startDagThread();
+    return logger;
+}
+
 void setProgressBarStore(ref<Store> store)
 {
     *progressBarStore->lock() = store.get_ptr();
+}
+
+void notifyProgressBarMissing(ref<Store> store, const MissingPaths & missing)
+{
+    std::function<void()> onNotify;
+    {
+        auto missingState(progressBarMissing->lock());
+        missingState->store = store.get_ptr();
+        missingState->willBuild.reserve(missingState->willBuild.size() + missing.willBuild.size());
+        for (const auto & path : missing.willBuild)
+            missingState->willBuild.push_back(store->printStorePath(path));
+        missingState->willSubstitute.reserve(missingState->willSubstitute.size() + missing.willSubstitute.size());
+        for (const auto & path : missing.willSubstitute)
+            missingState->willSubstitute.push_back(store->printStorePath(path));
+        missingState->expectedSubstitutes += missing.willSubstitute.size();
+        onNotify = missingState->onNotify;
+    }
+    if (onNotify)
+        onNotify();
 }
 
 } // namespace nix

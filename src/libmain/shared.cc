@@ -6,6 +6,7 @@
 #include "nix/store/store-open.hh"
 #include "nix/store/gc-store.hh"
 #include "nix/main/loggers.hh"
+#include "nix/main/progress-bar.hh"
 #include "nix/util/signals.hh"
 #include "nix/util/util.hh"
 
@@ -60,6 +61,9 @@ void printMissing(ref<Store> store, const std::vector<DerivedPath> & paths, Verb
 
 void printMissing(ref<Store> store, const MissingPaths & missing, Verbosity lvl)
 {
+    if (!missing.willBuild.empty() || !missing.willSubstitute.empty())
+        notifyProgressBarMissing(store, missing);
+
     if (!missing.willBuild.empty()) {
         if (missing.willBuild.size() == 1)
             printMsg(lvl, "this derivation will be built:");

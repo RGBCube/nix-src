@@ -13,6 +13,7 @@ enum class LogFormat {
     bar,
     barWithLogs,
     tui,
+    tuiTree,
 };
 
 struct LogFormatSetting : public BaseSetting<std::optional<std::string>>
@@ -40,7 +41,7 @@ struct LogFormatSettings : Config
         "log-format",
         R"(
           The format of log output; one of `raw`, `raw-with-logs`,
-          `internal-json`, `bar`, `bar-with-logs`, or `tui`.
+          `internal-json`, `bar`, `bar-with-logs`, `tui`, or `tui-tree`.
           If unset, defaults to `bar` for `nix` and `nix-prefetch-url`
           (or `raw-with-logs` for legacy commands).
         )"};

@@ -20,6 +20,8 @@ static LogFormat parseLogFormat(const std::string & logFormatStr)
         return LogFormat::barWithLogs;
     else if (logFormatStr == "tui")
         return LogFormat::tui;
+    else if (logFormatStr == "tui-tree")
+        return LogFormat::tuiTree;
     throw UsageError("option 'log-format' has an invalid value '%s'", logFormatStr);
 }
 
@@ -36,7 +38,7 @@ void LogFormatSetting::convertToArg(Args & args, const std::string & category)
     args.addFlag({
         .longName = name,
         .description =
-            "Set the format of log output; one of `raw`, `raw-with-logs`, `internal-json`, `bar`, `bar-with-logs` or `tui`.",
+            "Set the format of log output; one of `raw`, `raw-with-logs`, `internal-json`, `bar`, `bar-with-logs`, `tui` or `tui-tree`.",
         .category = loggingCategory,
         .labels = {"format"},
         .handler = {[this](std::string s) {
@@ -68,6 +70,8 @@ static std::unique_ptr<Logger> makeLogger(LogFormat format)
     }
     case LogFormat::tui:
         return makeProgressIndicator();
+    case LogFormat::tuiTree:
+        return makeTreeProgressIndicator();
     default:
         unreachable();
     }

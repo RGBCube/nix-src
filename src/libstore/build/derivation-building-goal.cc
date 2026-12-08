@@ -473,7 +473,8 @@ Goal::Co DerivationBuildingGoal::tryToBuild(StorePathSet inputPaths)
                 lvlWarn,
                 actBuildWaiting,
                 fmt("waiting for lock on %s",
-                    Magenta(concatMapStringsSep(", ", lockFiles, [](auto & p) { return "'" + p.string() + "'"; }))));
+                    Magenta(concatMapStringsSep(", ", lockFiles, [](auto & p) { return "'" + p.string() + "'"; }))),
+                Logger::Fields{worker.store.printStorePath(drvPath)});
 
             /* Wait then try locking again, repeat until success (returned
                boolean is true). */
@@ -546,7 +547,8 @@ Goal::Co DerivationBuildingGoal::tryToBuild(StorePathSet inputPaths)
                 *logger,
                 lvlWarn,
                 actBuildWaiting,
-                fmt("waiting for a machine to build '%s'", Magenta(worker.store.printStorePath(drvPath))));
+                fmt("waiting for a machine to build '%s'", Magenta(worker.store.printStorePath(drvPath))),
+                Logger::Fields{worker.store.printStorePath(drvPath)});
 
             while (true) {
                 co_await waitForAWhile();
@@ -738,7 +740,7 @@ Goal::Co DerivationBuildingGoal::buildWithHook(
                             /* The hook exports its own telemetry. */
                             RemoteLogSource remoteLogSource;
                             auto s = handleJSONLogMessage(
-                                *json, worker.act, hook->activities, "the derivation builder", true);
+                                *json, *buildLog->act, hook->activities, "the derivation builder", true);
                             // ensure that logs from a builder using `ssh-ng://` as protocol
                             // are also available to `nix log`.
                             if (s && logFile->sink) {
@@ -1031,7 +1033,8 @@ Goal::Co DerivationBuildingGoal::buildLocally(
                     *logger,
                     lvlWarn,
                     actBuildWaiting,
-                    fmt("waiting for a free build user ID for '%s'", Magenta(worker.store.printStorePath(drvPath))));
+                    fmt("waiting for a free build user ID for '%s'", Magenta(worker.store.printStorePath(drvPath))),
+                    Logger::Fields{worker.store.printStorePath(drvPath)});
             co_await waitForAWhile();
             continue;
         }

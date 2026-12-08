@@ -1143,9 +1143,15 @@ std::map<StorePath, StorePath> copyPaths(
         pathsMap.insert_or_assign(path, path);
 
     Store::PathsSource pathsToCopy;
+    json copyRefs = json::object();
 
     for (auto & missingPath : sortedMissing | std::views::reverse) {
         auto info = srcStore.queryPathInfo(missingPath);
+        auto storePathS = srcStore.printStorePath(missingPath);
+        auto & refList = copyRefs[storePathS] = json::array();
+        for (auto & ref : info->references)
+            if (ref != missingPath && missing.contains(ref))
+                refList.push_back(srcStore.printStorePath(ref));
 
         auto storePathForDst = computeStorePathForDst(srcStore, dstStore, *info);
         pathsMap.insert_or_assign(missingPath, storePathForDst);
@@ -1190,6 +1196,12 @@ std::map<StorePath, StorePath> copyPaths(
         });
         pathsToCopy.emplace_back(std::move(infoForDst), std::move(source));
     }
+
+    act.result(std::to_array<std::pair<std::string_view, Logger::Field>>({
+        {"nix.copy.src", srcStore.config.getHumanReadableURI()},
+        {"nix.copy.dst", dstStore.config.getHumanReadableURI()},
+        {"nix.copy.references", &copyRefs},
+    }));
 
     dstStore.addMultipleToStore(std::move(pathsToCopy), act, repair, checkSigs);
 
