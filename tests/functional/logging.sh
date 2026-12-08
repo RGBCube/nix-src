@@ -97,3 +97,11 @@ if isDaemonNewer "2.36pre"; then
     (( $(jq -s '[.[] | select(.action == "result" and .type == 10114 and .payload."nix.build.result".success == false
         and (.payload."nix.build.result".errorMsg | contains("�d")))] | length' < "$TEST_ROOT/log6.json") > 0 ))
 fi
+
+# Test the `tui` log format. Since stderr is not a terminal, it prints
+# plain log messages, like the `bar` log format.
+clearStore
+nix build --log-format tui -L --file dependencies.nix --no-link 2>&1 | tee "$TEST_ROOT/tui.log"
+grepQuiet 'building.*dependencies-top.drv' "$TEST_ROOT/tui.log"
+grepQuiet 'dependencies-top> FOO' "$TEST_ROOT/tui.log"
+(! grepQuiet $'\e' "$TEST_ROOT/tui.log")
